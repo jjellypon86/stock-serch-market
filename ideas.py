@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -47,8 +48,16 @@ IDEAS_COLUMNS = [
     "d20_exit_date", "d20_ret", "d20_bench", "d20_net_excess",
     "d60_exit_date", "d60_ret", "d60_bench", "d60_net_excess",
     "tag",
+    # 아래는 나중에 추가된 컬럼 — 반드시 tag 뒤에만 덧붙여야 기존 행과 _COL 인덱스가 어긋나지 않는다
+    "op_margin", "debt_ratio", "roe", "profit_q4", "per", "pbr",
 ]
 _COL = {name: i + 1 for i, name in enumerate(IDEAS_COLUMNS)}
+
+CHECK_DEFAULTS: dict[str, float] = {
+    "min_rev_yoy": 30.0, "min_profit_quarters": 4, "max_debt_ratio": 200.0, "min_op_margin": 5.0,
+    "soft_fall_min": -35.0, "soft_fall_max": -20.0, "max_vol60": 45.0,
+}
+CHECK: dict[str, float] = {**CHECK_DEFAULTS, **(P.get("checklist") or {})}  # 키가 없으면 기본값 → 기존 동작 유지
 
 
 def _to_num(value: object) -> float | None:
@@ -64,20 +73,41 @@ def _clean(value: object, digits: int) -> float | str:
     return "" if number is None or pd.isna(number) else round(number, digits)
 
 
-def _fetch_quarter(code: str) -> dict[str, float | str] | None:
-    """최근 확정 분기 매출·영업이익과 전년 동기 대비 매출 증가율 (확정치만, 추정치 제외)"""
-    try:
-        resp = requests.get(
-            f"https://m.stock.naver.com/api/stock/{code}/finance/quarter", headers=_NAVER_HEADERS, timeout=10
-        )
-        info = resp.json().get("financeInfo") or {}
-    except Exception:
-        return None
+def _get_json_retry(url: str, retries: int = 3) -> dict | None:
+    """네이버 API 조회: 호출 간 0.2초 지연, 429/5xx는 지수 백오프로 재시도. 실패하면 None (로그에 URL·종목을 출력하지 않음)"""
+    for attempt in range(retries):
+        time.sleep(0.2)
+        try:
+            resp = requests.get(url, headers=_NAVER_HEADERS, timeout=10)
+        except Exception:
+            time.sleep(2 ** attempt)
+            continue
+        if resp.status_code == 429 or resp.status_code >= 500:
+            time.sleep(2 ** attempt)
+            continue
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_finance(data: dict | None) -> tuple[dict[str, dict[str, float | None]], dict[str, bool]]:
+    """finance API 응답 → (행 제목별 {기간키: 값}, 기간키별 추정치 여부)"""
+    info = (data or {}).get("financeInfo") or {}
     estimated = {t["key"]: t.get("isConsensus") == "Y" for t in info.get("trTitleList", [])}
     rows = {
         r.get("title"): {k: _to_num(v.get("value")) for k, v in (r.get("columns") or {}).items()}
         for r in info.get("rowList", [])
     }
+    return rows, estimated
+
+
+def _fetch_quarter(code: str) -> dict[str, float | str] | None:
+    """최근 확정 분기 매출·영업이익, 전년 동기 대비 매출 증가율, 최근 4분기 흑자 분기 수 (확정치만, 추정치 제외)"""
+    rows, estimated = _parse_finance(
+        _get_json_retry(f"https://m.stock.naver.com/api/stock/{code}/finance/quarter")
+    )
     revenue, op = rows.get("매출액", {}), rows.get("영업이익", {})
     actual = sorted(k for k, v in revenue.items() if v is not None and not estimated.get(k, False))
     if not actual:
@@ -86,11 +116,40 @@ def _fetch_quarter(code: str) -> dict[str, float | str] | None:
     base = revenue.get(str(int(latest[:4]) - 1) + latest[4:])
     if not base or base <= 0 or revenue[latest] is None:
         return None
+    last4 = actual[-4:]
+    profit_q4 = float("nan")
+    if len(last4) == 4 and all(op.get(k) is not None for k in last4):
+        profit_q4 = float(sum(1 for k in last4 if (op[k] or 0) > 0))
     return {
         "quarter": latest,
         "rev_yoy": (float(revenue[latest]) / base - 1) * 100,
         "op_eok": float(op[latest]) if op.get(latest) is not None else float("nan"),
+        "profit_q4": profit_q4,
     }
+
+
+def _fetch_annual(code: str) -> dict[str, float]:
+    """최근 확정 연도의 영업이익률·부채비율·ROE·PER·PBR (없으면 NaN)"""
+    rows, estimated = _parse_finance(
+        _get_json_retry(f"https://m.stock.naver.com/api/stock/{code}/finance/annual")
+    )
+    out: dict[str, float] = {}
+    for key, title in (("op_margin", "영업이익률"), ("debt_ratio", "부채비율"), ("roe", "ROE"), ("per", "PER"), ("pbr", "PBR")):
+        series = rows.get(title, {})
+        actual = sorted(k for k, v in series.items() if v is not None and not estimated.get(k, False))
+        out[key] = float(series[actual[-1]] or 0.0) if actual else float("nan")
+    return out
+
+
+def enrich_candidates(picked: pd.DataFrame) -> pd.DataFrame:
+    """필터를 통과한 후보(≤20개)에만 연간 재무(영업이익률·부채비율·ROE·PER·PBR)를 추가"""
+    if picked.empty:
+        return picked
+    out = picked.copy()
+    extras = [_fetch_annual(str(t)) for t in out["ticker"]]
+    for col in ("op_margin", "debt_ratio", "roe", "per", "pbr"):
+        out[col] = [e.get(col, float("nan")) for e in extras]
+    return out
 
 
 def _price_metrics(df: pd.DataFrame) -> dict[str, float] | None:
@@ -159,40 +218,78 @@ def _get_ideas_worksheet():
     creds = Credentials.from_service_account_info(st.secrets["gcp_service_account"], scopes=SCOPES)
     sh = gspread.authorize(creds).open(SHEET_NAME)
     try:
-        return sh.worksheet(IDEAS_WS)
+        ws = sh.worksheet(IDEAS_WS)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=IDEAS_WS, rows=1000, cols=len(IDEAS_COLUMNS))
         ws.append_row(IDEAS_COLUMNS)
         return ws
 
+    # 기존 시트는 IDEAS_COLUMNS에 새 컬럼이 추가돼도 헤더가 갱신되지 않으므로 매번 대조해 누락분을 뒤에 보강(멱등)
+    try:
+        header = ws.row_values(1)
+        missing = [c for c in IDEAS_COLUMNS if c not in header]
+        if missing:
+            needed = len(header) + len(missing)
+            if ws.col_count < needed:
+                ws.add_cols(needed - ws.col_count)
+            ws.update(range_name=gspread.utils.rowcol_to_a1(1, len(header) + 1), values=[missing])
+    except Exception:
+        pass  # 헤더 보강에 실패해도 기존 데이터 조회/저장은 계속 가능해야 함
+    return ws
 
-def save_ideas(df: pd.DataFrame, scan_date: str) -> tuple[bool, str, int, int]:
-    """후보를 비공개 시트에 기록 (scan_date+종목 중복은 건너뜀). 반환: (성공, 에러, 저장수, 중복수)"""
+
+def save_ideas(df: pd.DataFrame, scan_date: str) -> tuple[bool, str, int, int, int]:
+    """
+    후보를 비공개 시트에 기록 (scan_date+종목 중복은 건너뜀). 이미 있는 행의 새 컬럼이 비어 있으면 채워 넣는다(보강).
+    반환: (성공, 에러, 저장수, 중복수, 보강수)
+    """
     if not _is_configured():
-        return False, "gcp_service_account secrets 미설정", 0, 0
+        return False, "gcp_service_account secrets 미설정", 0, 0, 0
     try:
         ws = _get_ideas_worksheet()
-        existing = {
-            (str(r.get("scan_date", "")), _norm_ticker(r.get("ticker", ""))) for r in ws.get_all_records()
-        }
+        existing: dict[tuple[str, str], tuple[int, dict[str, object]]] = {}
+        for i, er in enumerate(ws.get_all_records()):
+            existing[(str(er.get("scan_date", "")), _norm_ticker(er.get("ticker", "")))] = (i + 2, er)
+
         rows: list[list[object]] = []
+        backfill: list[dict[str, object]] = []
         skipped = 0
+        a1 = gspread.utils.rowcol_to_a1
         for _, r in df.iterrows():
             ticker = _norm_ticker(r["ticker"])
-            if (scan_date, ticker) in existing:
+            key = (scan_date, ticker)
+            if key in existing:
                 skipped += 1
+                row_no, record = existing[key]
+                if str(record.get("op_margin", "")).strip() == "" and str(record.get("profit_q4", "")).strip() == "":
+                    cells = [
+                        _clean(r.get("op_margin"), 1), _clean(r.get("debt_ratio"), 1), _clean(r.get("roe"), 1),
+                        _clean(r.get("profit_q4"), 0), _clean(r.get("per"), 1), _clean(r.get("pbr"), 2),
+                    ]
+                    if any(c != "" for c in cells):
+                        backfill.append({
+                            "range": f"{a1(row_no, _COL['op_margin'])}:{a1(row_no, _COL['pbr'])}",
+                            "values": [cells],
+                        })
                 continue
-            rows.append([
-                scan_date, "'" + ticker, r["name"], r["market"], int(r["close"]), str(r["quarter"]),
-                _clean(r["rev_yoy"], 1), _clean(r["op_eok"], 1),
-                _clean(r["high52"], 1), _clean(r["vol60"], 1), _clean(r["mcap_eok"], 0),
-                *([""] * 10), TAG,
-            ])
+            values: dict[str, object] = {
+                "scan_date": scan_date, "ticker": "'" + ticker, "name": r["name"], "market": r["market"],
+                "close": int(r["close"]), "quarter": str(r["quarter"]),
+                "rev_yoy": _clean(r["rev_yoy"], 1), "op_eok": _clean(r["op_eok"], 1),
+                "high52": _clean(r["high52"], 1), "vol60": _clean(r["vol60"], 1), "mcap_eok": _clean(r["mcap_eok"], 0),
+                "tag": TAG,
+                "op_margin": _clean(r.get("op_margin"), 1), "debt_ratio": _clean(r.get("debt_ratio"), 1),
+                "roe": _clean(r.get("roe"), 1), "profit_q4": _clean(r.get("profit_q4"), 0),
+                "per": _clean(r.get("per"), 1), "pbr": _clean(r.get("pbr"), 2),
+            }
+            rows.append([values.get(c, "") for c in IDEAS_COLUMNS])
         if rows:
             ws.append_rows(rows, value_input_option="USER_ENTERED")
-        return True, "", len(rows), skipped
+        if backfill:
+            ws.batch_update(backfill, value_input_option="USER_ENTERED")
+        return True, "", len(rows), skipped, len(backfill)
     except Exception as e:
-        return False, str(e), 0, 0
+        return False, type(e).__name__, 0, 0, 0
 
 
 def _evaluate(ticker: str, market: str, scan_date: str) -> dict[str, object] | None:
@@ -312,4 +409,92 @@ def summarize_ideas(df: pd.DataFrame) -> list[dict[str, object]]:
             "초과 플러스 비율(%)": round(float((done[col] > 0).mean() * 100), 1),
             "t값(28일 블록)": round(t_value, 2),
         })
+    return out
+
+
+def _opt(value: object) -> float | None:
+    number = _to_num(value)
+    return None if number is None or pd.isna(number) else number
+
+
+def checklist_for_row(row: pd.Series | dict[str, object], cfg: dict[str, float] | None = None) -> dict[str, object]:
+    """
+    후보 한 행의 기준 체크리스트. 점수·가중치 없이 기준선 통과 여부(True/False/None=정보 없음)만 계산한다.
+    반환: {"items": [{항목, 기준, 값, 충족}], "met": 충족 수, "total": 확인 가능한 항목 수}
+    """
+    c = cfg or CHECK
+    rev, profit, debt, margin, fall, vol = (
+        _opt(row.get(k)) for k in ("rev_yoy", "profit_q4", "debt_ratio", "op_margin", "high52", "vol60")
+    )
+    items: list[dict[str, object]] = [
+        {
+            "항목": "매출 성장", "기준": f"전년동기 대비 +{c['min_rev_yoy']:.0f}% 이상",
+            "값": None if rev is None else f"{rev:+.0f}%",
+            "충족": None if rev is None else rev >= c["min_rev_yoy"],
+        },
+        {
+            "항목": "이익 지속", "기준": f"최근 4분기 중 흑자 {c['min_profit_quarters']:.0f}분기 이상",
+            "값": None if profit is None else f"{profit:.0f}/4분기 흑자",
+            "충족": None if profit is None else profit >= c["min_profit_quarters"],
+        },
+        {
+            "항목": "재무 건전성", "기준": f"부채비율 {c['max_debt_ratio']:.0f}% 이하",
+            "값": None if debt is None else f"{debt:.0f}%",
+            "충족": None if debt is None else debt <= c["max_debt_ratio"],
+        },
+        {
+            "항목": "수익성", "기준": f"영업이익률 {c['min_op_margin']:.0f}% 이상",
+            "값": None if margin is None else f"{margin:.1f}%",
+            "충족": None if margin is None else margin >= c["min_op_margin"],
+        },
+        {
+            "항목": "주가 위치", "기준": f"52주 고점 대비 {c['soft_fall_min']:.0f}% ~ {c['soft_fall_max']:.0f}% (완만하게 빠진 쪽)",
+            "값": None if fall is None else f"{fall:.0f}%",
+            "충족": None if fall is None else c["soft_fall_min"] <= fall <= c["soft_fall_max"],
+        },
+        {
+            "항목": "변동성", "기준": f"60일 연변동성 {c['max_vol60']:.0f}% 이하",
+            "값": None if vol is None else f"{vol:.0f}%",
+            "충족": None if vol is None else vol <= c["max_vol60"],
+        },
+    ]
+    known = [i for i in items if i["충족"] is not None]
+    return {"items": items, "met": sum(1 for i in known if i["충족"]), "total": len(known)}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_company_card(code: str) -> dict[str, str]:
+    """상세 카드용: 회사 소개와 배당수익률. 보기 시점에 한 종목만 조회하고 시트에는 저장하지 않는다."""
+    out = {"summary": "", "dividend": ""}
+    annual = _get_json_retry(f"https://m.stock.naver.com/api/stock/{code}/finance/annual") or {}
+    summary = annual.get("corporationSummary") or {}
+    out["summary"] = " ".join(str(summary[k]).strip() for k in ("comment1", "comment2", "comment3") if summary.get(k))
+    integration = _get_json_retry(f"https://m.stock.naver.com/api/stock/{code}/integration") or {}
+    for item in integration.get("totalInfos", []):
+        if item.get("code") == "dividendYieldRatio":
+            out["dividend"] = str(item.get("value", ""))
+    return out
+
+
+def summarize_by_checklist(df: pd.DataFrame) -> list[dict[str, object]]:
+    """
+    체크리스트 충족 수(5개 이상 vs 미만)별 20·60거래일 성적. 새 지표가 없는 과거 행(확인 가능 항목 4개 미만)은 제외한다.
+    표본이 작으면 의미가 없으므로 판정 수를 함께 보여 준다.
+    """
+    if df.empty:
+        return []
+    d = df.copy()
+    checks = [checklist_for_row(r) for _, r in d.iterrows()]
+    d["_met"] = [int(c["met"]) for c in checks]
+    d["_total"] = [int(c["total"]) for c in checks]
+    d = d[d["_total"] >= 4]
+    out: list[dict[str, object]] = []
+    for label, mask in (("5개 이상 충족", d["_met"] >= 5), ("5개 미만 충족", d["_met"] < 5)):
+        row: dict[str, object] = {"구분": label}
+        for hold in HOLDS:
+            col = f"d{hold}_net_excess"
+            vals = pd.to_numeric(d.loc[mask, col], errors="coerce").dropna() if col in d.columns else pd.Series(dtype=float)
+            row[f"{hold}일 판정 수"] = len(vals)
+            row[f"{hold}일 평균 초과(%)"] = round(float(vals.mean()), 2) if len(vals) else "–"
+        out.append(row)
     return out

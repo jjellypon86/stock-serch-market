@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from notify import send_telegram
 from paper import save_paper_signals, scan_lowvol_trend, update_paper_results
 from scanner import scan_day_trading
 from sheets import is_configured, save_scan_results, update_results
@@ -29,6 +30,10 @@ def main() -> None:
     print(f"[daily_scan] 기준일: {date}")
 
     failures: list[str] = []
+    pullback_lines: list[str] = []  # 텔레그램(비공개)에만 쓰는 눌림목 후보 요약
+    paper_saved = 0
+    paper_judged = 0
+    already_done = False  # 오늘 이미 앞선 실행이 기록했는지 — 텔레그램 요약 중복 방지
 
     for market in MARKETS:
         print(f"[daily_scan] {market} 단기 스캔 시작...")
@@ -43,6 +48,10 @@ def main() -> None:
             print(f"[daily_scan] {market}: 후보 없음")
             continue
 
+        pullback_lines += [
+            f"- {r['name']}({r['ticker']}) 진입 {int(r['buy_price']):,} / 목표 {int(r['take_profit']):,} / 손절 {int(r['stop_loss']):,}"
+            for _, r in df.iterrows()
+        ]
         ok, err, saved, skipped = save_scan_results(df, "day", market, date)
         if ok:
             print(f"[daily_scan] {market}: {saved}건 저장, {skipped}건 중복 스킵")
@@ -72,6 +81,8 @@ def main() -> None:
             ok, err, saved, skipped = save_paper_signals(paper_df, date)
             if ok:
                 print(f"[paper] {saved}건 저장, {skipped}건 중복 스킵")
+                paper_saved = saved
+                already_done = saved == 0 and skipped > 0
             else:
                 print(f"[paper] 저장 실패: {err}")
                 failures.append("paper_save")
@@ -81,9 +92,23 @@ def main() -> None:
             failures.append("paper_update")
         else:
             print(f"[paper] {judged}건 판정 완료")
+            paper_judged = judged
     except Exception as e:
         print(f"[paper] 모의 추적 실패: {e}")
         failures.append("paper")
+
+    # 텔레그램 요약(비공개 채널이라 종목명 포함 가능). 하루 여러 번 도는 배치라 그날 첫 실행만 보내고, 실패는 항상 보냄
+    if not already_done or failures:
+        lines = [
+            f"[매일 배치] 기준일 {date[:4]}-{date[4:6]}-{date[6:]}",
+            "상태: " + ("정상" if not failures else f"일부 실패 ({', '.join(failures)})"),
+            f"모의추적: 신규 후보 {paper_saved}건 기록, 판정 갱신 {paper_judged}건",
+            f"눌림목 기록 판정 갱신 {updated}건",
+            "",
+            "참고 · 눌림목 후보 (검증되지 않은 조건, 판단 근거로 쓰지 마세요):",
+            *(pullback_lines or ["- 오늘은 후보 없음"]),
+        ]
+        print(f"[notify] 텔레그램 요약 {'전송' if send_telegram(chr(10).join(lines)) else '건너뜀/실패'}")
 
     # 실패를 Actions에서 "성공"으로 보이지 않게 비정상 종료
     if failures:

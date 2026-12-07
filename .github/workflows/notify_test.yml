@@ -1,0 +1,31 @@
+name: Notify Test
+
+on:
+  workflow_dispatch: {}      # Actions 탭에서 수동 실행 — 텔레그램 시크릿 설정 후 연결 확인용
+  push:
+    paths:
+      - 'scripts/notify_test.py'
+      - '.github/workflows/notify_test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Send test message
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/notify_test.py

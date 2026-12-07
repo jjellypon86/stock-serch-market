@@ -5,7 +5,7 @@ import streamlit as st
 
 from backtest import run_backtest, run_backtest_grid, run_edge_study, run_variant_study
 from paper import load_paper_history, summarize_paper, update_paper_results
-from ideas import load_ideas_history, summarize_ideas
+from ideas import checklist_for_row, fetch_company_card, load_ideas_history, summarize_by_checklist, summarize_ideas
 from scanner import scan_day_trading, scan_swing
 from analysis import calc_feature_distribution, run_full_analysis
 from sheets import evaluate_strategy, is_configured, load_history, save_analysis_report, save_scan_results, update_results
@@ -1151,9 +1151,9 @@ with tab_paper:
 # 아이디어 탭 (매출은 늘고 차트는 빠진 종목 후보 — 매주 자동 발굴, 추천 아님)
 with tab_ideas:
     st.subheader("💡 아이디어: 매출은 늘고 차트는 빠진 종목 후보")
-    st.caption(
-        "매주 일요일 저녁 자동으로 조건을 통과한 후보를 찾아 이곳에 올립니다. **추천이 아니라 조건 통과 목록**이며, "
-        "이 조건의 수익성은 아직 검증되지 않았습니다. 아래 '지금까지의 성적'이 쌓이면서 증거가 됩니다."
+    st.warning(
+        "**추천이 아닙니다.** 매주 자동으로 찾은 '조건 통과 목록'이며, 아래 체크리스트는 사용자 기준에 얼마나 맞는지 보여 주는 참고용입니다. "
+        "이 기준이 수익으로 이어지는지는 아직 검증되지 않았습니다(성적은 아래에 쌓입니다). 사기 전에 사업 내용·공시·이익의 질을 직접 확인하세요."
     )
 
     if not is_configured():
@@ -1165,27 +1165,59 @@ with tab_ideas:
         else:
             idea_dates = sorted(df_ideas["scan_date"].astype(str).unique(), reverse=True)
             picked_date = st.selectbox("기준일", idea_dates, format_func=lambda d: f"{d[:4]}-{d[4:6]}-{d[6:]}", key="ideas_date")
-            day_ideas = df_ideas[df_ideas["scan_date"].astype(str) == picked_date]
-            st.markdown(f"**후보 {len(day_ideas)}개** (매출 증가율 순 정렬이며 평가 순위가 아닙니다)")
-            st.dataframe(
-                day_ideas[["name", "market", "ticker", "close", "quarter", "rev_yoy", "op_eok", "high52", "vol60", "mcap_eok"]].rename(
-                    columns={
-                        "name": "종목", "market": "시장", "ticker": "코드", "close": "종가",
-                        "quarter": "기준 분기", "rev_yoy": "매출 증가율(전년동기, %)", "op_eok": "영업이익(억)",
-                        "high52": "52주 고점 대비(%)", "vol60": "60일 변동성(연, %)", "mcap_eok": "시총(억)",
-                    }
-                ),
-                use_container_width=True,
-                hide_index=True,
+            day_ideas = df_ideas[df_ideas["scan_date"].astype(str) == picked_date].copy()
+
+            checks = [checklist_for_row(r) for _, r in day_ideas.iterrows()]
+            day_ideas["충족"] = [f"{c['met']}/{c['total']}" if c["total"] else "–" for c in checks]
+
+            table_cols = {
+                "name": "종목", "market": "시장", "충족": "충족", "rev_yoy": "매출 증가(전년동기, %)",
+                "profit_q4": "흑자 분기(최근4)", "op_margin": "영업이익률(%)", "debt_ratio": "부채비율(%)", "roe": "ROE(%)",
+                "per": "PER", "pbr": "PBR", "high52": "52주 고점 대비(%)", "vol60": "변동성(연, %)", "mcap_eok": "시총(억)",
+            }
+            shown = day_ideas.reindex(columns=list(table_cols))
+            for col in ("rev_yoy", "profit_q4", "op_margin", "debt_ratio", "roe", "per", "pbr", "high52", "vol60", "mcap_eok"):
+                shown[col] = pd.to_numeric(shown[col], errors="coerce").round(1)
+            st.markdown(f"**후보 {len(day_ideas)}개** · 매출 증가율 순 정렬이며 평가 순위가 아닙니다. '충족'은 확인 가능한 기준 중 통과한 수입니다.")
+            st.dataframe(shown.rename(columns=table_cols), use_container_width=True, hide_index=True)
+
+            st.markdown("### 후보 상세 카드")
+            chosen = st.selectbox("자세히 볼 종목", day_ideas["name"].tolist(), key="ideas_detail")
+            row = day_ideas[day_ideas["name"] == chosen].iloc[0]
+            check = checklist_for_row(row)
+            st.markdown(f"**{chosen}** · 기준 {check['met']}/{check['total']}개 충족 (확인 가능한 항목 기준)")
+            st.table(pd.DataFrame([
+                {
+                    "항목": it["항목"], "기준": it["기준"], "값": it["값"] or "정보 없음",
+                    "결과": "✓" if it["충족"] is True else ("✗" if it["충족"] is False else "–"),
+                }
+                for it in check["items"]
+            ]))
+
+            card = fetch_company_card(str(row["ticker"]))
+            dividend = card["dividend"] or "정보 없음"
+            st.caption(
+                f"기준일 {picked_date[:4]}-{picked_date[4:6]}-{picked_date[6:]} · 최근 확정 분기 {row.get('quarter', '')} · 배당수익률 {dividend}"
             )
+            if card["summary"]:
+                st.markdown("**회사 소개** " + card["summary"])
+            st.markdown("**최근 뉴스**")
+            idea_news = get_stock_news(str(row["ticker"]), 3)
+            if idea_news:
+                for n in idea_news:
+                    st.markdown(f"- [{n['title']}]({n['url']}) `{n['date']}`")
+            else:
+                st.caption("뉴스를 불러오지 못했습니다.")
+            st.caption("성장 테마에 해당하는지는 회사 소개와 뉴스를 보고 직접 판단하세요. 테마는 점수에 반영하지 않습니다.")
 
             with st.expander("조건과 읽는 법"):
                 st.markdown(
-                    "- **조건:** 최근 확정 분기 매출이 전년 같은 분기보다 20% 이상 증가 · 52주 고점 대비 -20%~-50% · 최근 분기 영업이익 흑자 · "
+                    "- **후보 조건:** 최근 확정 분기 매출이 전년 같은 분기보다 20% 이상 증가 · 52주 고점 대비 -20%~-50% · 최근 분기 영업이익 흑자 · "
                     "60일 변동성 상위 30%와 최근 20일 15% 이상 급등 종목 제외\n"
+                    "- **체크리스트(점수 아님):** 매출 성장 +30% · 최근 4분기 모두 흑자 · 부채비율 200% 이하 · 영업이익률 5% 이상 · "
+                    "고점 대비 -20~-35%(완만하게 빠진 쪽) · 변동성 45% 이하. 값이 없으면 '–'로 두고 집계에서 제외합니다.\n"
                     "- **왜 변동성·급등을 거르나:** 10년 팩터 검증에서 변동성이 크고 복권처럼 급등한 종목이 이후 평균적으로 가장 부진했습니다(가장 견고한 결과).\n"
-                    "- **한계:** 재무는 최근 5개 분기만 보며 과거 데이터로 이 조건을 검증하지 못했습니다. 테마·업황·수급·밸류에이션은 반영되지 않습니다. "
-                    "사기 전에 사업 내용, 최근 공시, 이익의 질을 직접 확인하세요. 투자 권유가 아닙니다."
+                    "- **한계:** 재무는 최근 5개 분기와 연간 값만 보며 과거 데이터로 이 기준을 검증하지 못했습니다. 업황·수급·밸류에이션·테마는 반영되지 않습니다. 투자 권유가 아닙니다."
                 )
 
             st.markdown("**지금까지의 성적** (20·60거래일 뒤 시장지수 대비, 비용 0.33% 반영)")
@@ -1195,3 +1227,11 @@ with tab_ideas:
                 st.caption("t값은 28일 블록이 5개 이상 쌓여야 계산됩니다. 판단 기준: 비용후 초과 > 0, t값 ≥ 2, 표본 30건 이상, 최소 6개월 관찰.")
             else:
                 st.info("아직 20거래일이 지난 후보가 없어 판정 전입니다. 첫 기록일로부터 약 한 달 뒤부터 쌓입니다.")
+
+            st.markdown("**체크 충족 수별 성적** (충족 수가 많은 후보가 실제로 더 나은지 확인하는 용도)")
+            by_check = summarize_by_checklist(df_ideas)
+            if by_check and any(r.get("20일 판정 수", 0) or r.get("60일 판정 수", 0) for r in by_check):
+                st.table(pd.DataFrame(by_check))
+                st.caption("판정 수가 30건 미만이면 표본 부족으로 참고하지 마세요.")
+            else:
+                st.info("새 지표가 기록된 후보가 판정될 때(약 한 달 뒤)부터 표시됩니다.")

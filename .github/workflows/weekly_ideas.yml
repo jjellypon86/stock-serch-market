@@ -7,6 +7,7 @@ on:
   push:
     paths:                    # 스크립트/워크플로우를 수정해 푸시하면 자동 실행
       - 'scripts/weekly_ideas.py'
+      - 'ideas.py'
       - '.github/workflows/weekly_ideas.yml'
 
 permissions:
@@ -36,6 +37,9 @@ jobs:
 
       - name: Build ideas
         shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scripts/weekly_ideas.py ideas_summary.md 2>&1 | tee run.log
 
       - name: Open issue (종목명 없는 요약만)
@@ -50,6 +54,8 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           {
             echo "@jjellypon86 주간 아이디어 발굴이 실패했습니다. 로그: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -62,3 +68,8 @@ jobs:
           gh issue create --repo "${{ github.repository }}" \
             --title "⚠️ 주간 아이디어 실패 $(TZ=Asia/Seoul date +%Y-%m-%d)" \
             --body-file fail.md || true
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -s -o /dev/null -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=⚠️ 주간 아이디어 발굴 실패 — 로그: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          fi
