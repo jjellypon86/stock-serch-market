@@ -7,6 +7,9 @@ on:
     - cron: '47 9 * * 1-5'   # 백업 1: KST 18:47
     - cron: '17 12 * * 1-5'  # 백업 2: KST 21:17
   workflow_dispatch: {}      # Actions 탭에서 수동 실행 버튼
+  push:
+    paths:
+      - '.github/run_daily_scan'   # 이 파일을 바꿔 푸시하면 즉시 1회 실행 (텔레그램 항상 전송)
 
 permissions:
   contents: read

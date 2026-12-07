@@ -184,7 +184,7 @@ def main() -> None:
         failures.append("paper")
 
     # 텔레그램(비공개 채널이라 종목명 포함 가능). 하루 여러 번 도는 배치라 그날 첫 실행만 보내고, 실패는 항상 보냄
-    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"  # 수동 실행은 사용자가 받으려고 돌린 것이라 항상 전송
+    manual = os.environ.get("GITHUB_EVENT_NAME") in ("workflow_dispatch", "push")  # 수동 실행은 사용자가 받으려고 돌린 것이라 항상 전송
     if not already_done or failures or manual:
         performance = _performance_lines()  # 시트 캐시를 비우고 최신 기록을 읽음
         lines = [
