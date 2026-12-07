@@ -11,6 +11,7 @@ import sys
 from html import escape
 from pathlib import Path
 
+import FinanceDataReader as fdr
 import pandas as pd
 import yaml
 
@@ -23,6 +24,7 @@ from sheets import is_configured, load_history, save_scan_results, update_result
 from utils import get_last_trading_date, get_market_direction, get_stock_news
 
 MARKETS = ["KOSPI", "KOSDAQ"]
+DRY_DAYS_LIMIT = 3  # 후보가 이 거래일 수 이상 연속으로 없으면 기준 재점검 알림
 
 with open("config.yaml") as _f:
     _cfg = yaml.safe_load(_f)
@@ -52,6 +54,37 @@ def _market_line(date: str) -> str:
         return "시장: 확인 실패"
     warn = " ⚠️ 지수가 20일선 아래 — 신규 진입 주의" if m["trend"] == "하락" else ""
     return f"시장: KOSPI {m['kospi']:,} (20일선 대비 {m['gap_pct']:+.1f}%){warn}"
+
+
+def _dry_days(date: str) -> int | None:
+    """마지막으로 눌림목 후보가 기록된 뒤 지난 거래일 수 (확인 실패 시 None)"""
+    try:
+        df = load_history()
+        scans = [str(d) for d in df.loc[df["strategy"] == "day", "scan_date"] if str(d) <= date]
+        if not scans:
+            return None
+        last = max(scans)
+        index = fdr.DataReader("KS11", f"{last[:4]}-{last[4:6]}-{last[6:]}", f"{date[:4]}-{date[4:6]}-{date[6:]}").index
+        return int(sum(1 for d in index.strftime("%Y%m%d") if d > last))
+    except Exception:
+        return None
+
+
+def _no_candidate_lines(date: str, funnels: dict[str, dict[str, int]]) -> list[str]:
+    """후보가 없는 날의 안내. 연속 DRY_DAYS_LIMIT거래일 이상이면 어느 조건에서 많이 걸렸는지 함께 보냄"""
+    lines = ["", "오늘은 조건을 통과한 종목이 없습니다."]
+    days = _dry_days(date)
+    if days is None:
+        return lines + ["(연속 일수는 확인하지 못했습니다.)"]
+    lines.append(f"후보 없음 {days}거래일째")
+    if days < DRY_DAYS_LIMIT:
+        return lines
+    lines += ["", "🔧 <b>눌림목 기준 재점검이 필요합니다</b>", "오늘 많이 걸러진 조건:"]
+    for market, funnel in funnels.items():
+        top = sorted(funnel.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        lines.append(f"• {market}: " + escape(", ".join(f"{k} {v}종목" for k, v in top)))
+    lines.append("Claude Code에서 '눌림목 기준 재점검'이라고 말씀해 주세요. 기준은 자동으로 바꾸지 않습니다.")
+    return lines
 
 
 def _performance_lines() -> list[str]:
@@ -86,6 +119,7 @@ def main() -> None:
     paper_saved = 0
     paper_judged = 0
     already_done = False  # 오늘 이미 앞선 실행이 기록했는지 — 텔레그램 요약 중복 방지
+    funnels: dict[str, dict[str, int]] = {}
 
     for market in MARKETS:
         print(f"[daily_scan] {market} 단기 스캔 시작...")
@@ -98,6 +132,7 @@ def main() -> None:
 
         if df.empty:
             print(f"[daily_scan] {market}: 후보 없음")
+            funnels[market] = df.attrs.get("funnel", {})
             continue
 
         for _, r in df.iterrows():
@@ -149,15 +184,16 @@ def main() -> None:
 
     # 텔레그램(비공개 채널이라 종목명 포함 가능). 하루 여러 번 도는 배치라 그날 첫 실행만 보내고, 실패는 항상 보냄
     if not already_done or failures:
+        performance = _performance_lines()  # 시트 캐시를 비우고 최신 기록을 읽음
         lines = [
             f"<b>[눌림목] {date[:4]}-{date[4:6]}-{date[6:]}</b>",
             _market_line(date),
-            *(pullback_lines or ["", "오늘은 조건을 통과한 종목이 없습니다."]),
+            *(pullback_lines or _no_candidate_lines(date, funnels)),
             "",
             "<b>규칙</b>: 다음날 시초가가 진입가 ±1% 이내일 때만 · 손절가에 닿으면 매도 · 5거래일 지나면 청산",
             "",
             "<b>실제 성적</b> (자동 판정)",
-            *_performance_lines(),
+            *performance,
             "",
             "배치 상태: " + ("정상" if not failures else f"일부 실패 ({', '.join(failures)})")
             + f" · 눌림목 판정 {updated}건 · 모의추적 신규 {paper_saved}건, 판정 {paper_judged}건",

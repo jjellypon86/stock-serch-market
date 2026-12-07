@@ -234,7 +234,9 @@ def scan_day_trading(date: str, market: str = "KOSPI") -> pd.DataFrame:
     print(f"[scan_day] {market} 대상 {len(tickers)}종목, 통과 {len(results)}건, 탈락: {funnel}")
 
     if not results:
-        return pd.DataFrame()
+        empty = pd.DataFrame()
+        empty.attrs["funnel"] = funnel  # 후보가 없는 이유를 알림에 쓰기 위함
+        return empty
 
     return _select_best3(pd.DataFrame(results))
 
