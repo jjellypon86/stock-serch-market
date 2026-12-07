@@ -976,3 +976,207 @@ def run_portfolio_study(
         "비용(%)": round(EDGE_COST_PCT, 2),
     }])
     return {"meta": meta, "result": pd.DataFrame(result_rows), "robust": pd.DataFrame(robust_rows)}
+
+
+# ── 팩터 검증 (한국 시장에서 오래 작동했는지) ──────────────────────────────────
+# 시세·거래량만으로 만들 수 있는 팩터 10개를 사전 고정하고, 20·60거래일 비중첩 리밸런싱으로
+# 순위상관(IC)·상위/하위 20% 수익 차이·상위 20% 롱온리 비용후 초과수익을 측정한다.
+# 가치(PER/PBR)·퀄리티는 과거 시점 재무 데이터가 없어 제외. 합격: |IC t| ≥ 3(검정 20개 보정),
+# 전반/후반 부호 일치, 60% 이상의 해에서 같은 방향.
+
+FACTOR_HORIZONS: list[int] = [20, 60]
+FACTOR_T_PASS = 3.0
+FACTOR_YEAR_CONSISTENCY = 60.0
+FACTOR_LOOKBACK_DAYS = 400  # 12개월 모멘텀 등 긴 룩백 확보용 추가 조회 기간(달력일)
+
+# (컬럼, 표시 이름) — 값이 클수록 이후 수익이 높을 것으로 기대하는 방향으로 부호 정렬
+FACTORS: list[tuple[str, str]] = [
+    ("mom_12_1", "모멘텀 12-1개월"),
+    ("mom_6_1", "모멘텀 6-1개월"),
+    ("mom_3_1", "모멘텀 3-1개월"),
+    ("rev_1m", "단기반전 1개월(최근 하락 클수록↑)"),
+    ("rev_1w", "단기반전 1주(최근 하락 클수록↑)"),
+    ("low_vol", "저변동성(60일)"),
+    ("high52", "52주 고점 근접"),
+    ("high20", "20일 고점 근접"),
+    ("small", "소형·저유동성(거래대금 작을수록↑)"),
+    ("low_max", "저최대일수익(20일, 복권형 회피)"),
+]
+
+
+def _build_factor_frame(df_raw: pd.DataFrame, ticker: str, window_start: pd.Timestamp) -> pd.DataFrame:
+    """종목 하나의 팩터 값 + 미래 수익률(다음날 시가 매수 → N거래일째 종가). 벡터화, 신호 탐지 없음."""
+    close, open_, high, vol = df_raw["종가"], df_raw["시가"], df_raw["고가"], df_raw["거래량"]
+    ret = close.pct_change()
+    dollar_vol = np.log1p((close * vol).rolling(20).mean())
+
+    feat = pd.DataFrame(index=df_raw.index)
+    feat["mom_12_1"] = close.shift(20) / close.shift(250) - 1
+    feat["mom_6_1"] = close.shift(20) / close.shift(125) - 1
+    feat["mom_3_1"] = close.shift(20) / close.shift(60) - 1
+    feat["rev_1m"] = -(close / close.shift(20) - 1)
+    feat["rev_1w"] = -(close / close.shift(5) - 1)
+    feat["low_vol"] = -ret.rolling(60).std() * np.sqrt(252)
+    feat["high52"] = close / high.rolling(250).max() - 1
+    feat["high20"] = close / high.rolling(20).max() - 1
+    feat["small"] = -dollar_vol
+    feat["low_max"] = -ret.rolling(20).max()
+    feat["log_dollar_vol"] = dollar_vol
+
+    entry = open_.shift(-1)
+    for horizon in FACTOR_HORIZONS:
+        feat[f"fwd{horizon}"] = (close.shift(-horizon) / entry - 1) * 100
+    feat = feat.replace([np.inf, -np.inf], np.nan)
+
+    feat = feat[feat.index >= window_start]
+    feat = feat.dropna(subset=[c for c, _ in FACTORS] + ["log_dollar_vol", "fwd20"])
+    feat["ticker"] = ticker
+    feat.index.name = "date"
+    return feat.reset_index()
+
+
+def _collect_factor_frames(months: int, markets: list[str] | None, sample_size: int) -> pd.DataFrame | None:
+    markets = markets or ["KOSPI", "KOSDAQ"]
+    now = datetime.now()
+    end_date = now.strftime("%Y%m%d")
+    start_date = _get_date_range(end_date, days=months * 30 + FACTOR_LOOKBACK_DAYS)
+    window_start = pd.Timestamp(now - timedelta(days=months * 30))
+
+    listings = [get_stock_listing(m) for m in markets]
+    listings = [d for d in listings if not d.empty]
+    if not listings:
+        st.warning("종목 데이터를 가져올 수 없습니다.")
+        return None
+
+    universe = pd.concat(listings)
+    universe = universe[~universe.index.duplicated()]
+    universe = universe[universe["market_cap"] >= MIN_MARKET_CAP]
+    if len(universe) > sample_size:
+        universe = universe.sample(sample_size, random_state=42)
+    tickers = universe.index.tolist()
+
+    frames: list[pd.DataFrame] = []
+    progress = st.progress(0, text="팩터 검증 진행 중...")
+    for i, ticker in enumerate(tickers):
+        progress.progress((i + 1) / len(tickers), text=f"팩터 검증: {ticker} ({i+1}/{len(tickers)})")
+        df_raw = get_ohlcv(ticker, start_date, end_date)
+        if len(df_raw) < 300:
+            continue
+        frame = _build_factor_frame(df_raw, ticker, window_start)
+        if not frame.empty:
+            frames.append(frame)
+    progress.empty()
+    return pd.concat(frames, ignore_index=True) if frames else None
+
+
+def _factor_track(
+    groups: dict[pd.Timestamp, pd.DataFrame],
+    dates: list[pd.Timestamp],
+    horizon: int,
+    offset: int,
+) -> dict[str, list[tuple[pd.Timestamp, float, float, float]]]:
+    """
+    offset부터 horizon 간격(비중첩)으로 리밸런싱하며 팩터별 (날짜, IC, Q5−Q1, 상위20% 비용후 초과)를 기록
+    """
+    col = f"fwd{horizon}"
+    out: dict[str, list[tuple[pd.Timestamp, float, float, float]]] = {c: [] for c, _ in FACTORS}
+    for d in dates[offset::horizon]:
+        frame = groups[d]
+        valid = frame[frame[col].notna()]
+        if len(valid) < 30:
+            continue
+        y = valid[col]
+        market = float(y.mean())
+        y_rank = y.rank()
+        for name, _ in FACTORS:
+            x = valid[name]
+            ic = x.rank().corr(y_rank)
+            if pd.isna(ic):
+                continue
+            bucket = pd.qcut(x.rank(method="first"), 5, labels=False)
+            top = float(y[bucket == 4].mean())
+            bottom = float(y[bucket == 0].mean())
+            out[name].append((d, float(ic), top - bottom, top - market - EDGE_COST_PCT))
+    return out
+
+
+def run_factor_study(
+    months: int = 120,
+    markets: list[str] | None = None,
+    sample_size: int = 300,
+) -> dict[str, pd.DataFrame]:
+    """
+    팩터 검증. 반환: meta, result(보유기간·팩터별 지표·판정).
+    t값은 비중첩 리밸런싱 기간 단위(겹침 없음). 연도 일관성 = 해당 연도 평균 IC가 전체 부호와 같은 연도의 비율.
+    """
+    all_df = _collect_factor_frames(months, markets, sample_size)
+    if all_df is None:
+        return {}
+    all_df = all_df[all_df["log_dollar_vol"] >= np.log1p(VARIANT_MIN_DOLLAR_VOL)].copy()
+    all_df = all_df[all_df.groupby("date")["ticker"].transform("count") >= 30].copy()
+    if all_df.empty:
+        return {}
+
+    groups = {d: g for d, g in all_df.groupby("date")}
+    dates = sorted(groups)
+    rows: list[dict[str, float | str]] = []
+
+    for horizon in FACTOR_HORIZONS:
+        offsets = [0, horizon // 4, horizon // 2, 3 * horizon // 4]
+        tracks = [_factor_track(groups, dates, horizon, off) for off in offsets]
+
+        for name, label in FACTORS:
+            recs = tracks[0][name]
+            if len(recs) < 10:
+                continue
+            rec_dates = [r[0] for r in recs]
+            ic = np.array([r[1] for r in recs])
+            spread = np.array([r[2] for r in recs])
+            top_net = np.array([r[3] for r in recs])
+            n = len(ic)
+            mean_ic = float(ic.mean())
+            t_ic = _tstat(pd.Series(ic))
+            sign = float(np.sign(mean_ic)) or 1.0
+            first_ic, second_ic = float(ic[: n // 2].mean()), float(ic[n // 2:].mean())
+
+            yearly = pd.Series(ic, index=pd.DatetimeIndex(rec_dates).year).groupby(level=0).mean()
+            year_consistency = float((yearly * sign > 0).mean() * 100)
+
+            offset_means = [float(np.mean([r[1] for r in t[name]])) for t in tracks if len(t[name]) >= 5]
+            t_top = _tstat(pd.Series(top_net))
+
+            ic_pass = (
+                isinstance(t_ic, float)
+                and abs(t_ic) >= FACTOR_T_PASS
+                and first_ic * sign > 0
+                and second_ic * sign > 0
+                and year_consistency >= FACTOR_YEAR_CONSISTENCY
+            )
+            long_ok = float(top_net.mean()) > 0 and isinstance(t_top, float) and t_top >= 2.0
+            rows.append({
+                "팩터": label,
+                "보유(거래일)": horizon,
+                "기간 수": n,
+                "평균 IC(%)": round(mean_ic * 100, 2),
+                "IC t값": round(t_ic, 2),
+                "IC>0 비율(%)": round(float((ic > 0).mean() * 100), 1),
+                "전반/후반 IC(%)": f"{first_ic * 100:.2f} / {second_ic * 100:.2f}",
+                "같은 방향 연도(%)": round(year_consistency, 1),
+                "시작일별 IC 범위(%)": f"{min(offset_means) * 100:.2f} ~ {max(offset_means) * 100:.2f}" if offset_means else "-",
+                "Q5−Q1(%/기간)": round(float(spread.mean()), 2),
+                "상위20% 비용후 초과(%/기간)": round(float(top_net.mean()), 2),
+                "상위20% t값": round(t_top, 2),
+                "IC 판정": "합격" if ic_pass else "탈락",
+                "롱온리 가능": "예" if long_ok else "아니오",
+            })
+
+    meta = pd.DataFrame([{
+        "거래일 수": len(dates),
+        "거래가능 종목-일": len(all_df),
+        "종목 수": all_df["ticker"].nunique(),
+        "팩터 수": len(FACTORS),
+        "검정 수": len(FACTORS) * len(FACTOR_HORIZONS),
+        "합격선 |t|": FACTOR_T_PASS,
+        "비용(%)": round(EDGE_COST_PCT, 2),
+    }])
+    return {"meta": meta, "result": pd.DataFrame(rows)}
