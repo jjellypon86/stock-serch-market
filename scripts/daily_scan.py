@@ -8,17 +8,69 @@ Streamlit 서버 없이 `python scripts/daily_scan.py`로 직접 실행 가능.
 """
 
 import sys
+from html import escape
 from pathlib import Path
+
+import pandas as pd
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from notify import send_telegram
 from paper import save_paper_signals, scan_lowvol_trend, update_paper_results
 from scanner import scan_day_trading
-from sheets import is_configured, save_scan_results, update_results
-from utils import get_last_trading_date
+from sheets import is_configured, load_history, save_scan_results, update_results
+from utils import get_last_trading_date, get_market_direction, get_stock_news
 
 MARKETS = ["KOSPI", "KOSDAQ"]
+
+with open("config.yaml") as _f:
+    _cfg = yaml.safe_load(_f)
+
+
+def _candidate_lines(r: pd.Series, market: str) -> list[str]:
+    """눌림목 후보 1종목 (HTML 서식 — 외부 문자열은 이스케이프)"""
+    buy, tp, sl = int(r["buy_price"]), int(r["take_profit"]), int(r["stop_loss"])
+    lines = [
+        "",
+        f"<b>{escape(str(r['name']))}</b> ({r['ticker']}, {market})",
+        f"진입 {buy:,} / 목표 {tp:,} ({(tp / buy - 1) * 100:+.1f}%) / 손절 {sl:,} ({(sl / buy - 1) * 100:+.1f}%)",
+        f"손익비 {r['risk_reward']} · 눌림 {r['pullback_pct']}% · 최근 순매수일 기관 {r['inst_days']} 외국인 {r['foreign_days']}",
+    ]
+    for n in get_stock_news(str(r["ticker"]), 3):
+        title = n["title"].replace("\\[", "[").replace("\\]", "]")  # 앱(마크다운)용 이스케이프 해제
+        lines.append(f'• <a href="{escape(n["url"])}">{escape(title)}</a>')
+    return lines
+
+
+def _market_line(date: str) -> str:
+    try:
+        m = get_market_direction(date)
+    except Exception:
+        return "시장: 확인 실패"
+    if m["trend"] == "unknown":
+        return "시장: 확인 실패"
+    warn = " ⚠️ 지수가 20일선 아래 — 신규 진입 주의" if m["trend"] == "하락" else ""
+    return f"시장: KOSPI {m['kospi']:,} (20일선 대비 {m['gap_pct']:+.1f}%){warn}"
+
+
+def _performance_lines() -> list[str]:
+    """눌림목 단기 기록의 실제 판정 성적 (현재 전략 버전과 전체)"""
+    load_history.clear()
+    df = load_history()
+    if df.empty or "result" not in df.columns:
+        return ["• 성적을 불러오지 못했습니다."]
+    done = df[(df["strategy"] == "day") & df["result"].isin(["WIN", "LOSS", "EXPIRED"])]
+    version = str(_cfg["strategy"]["version"])
+    lines = []
+    for label, part in ((f"현재 조건({version})", done[done["strategy_ver"] == version]), ("전체 기간", done)):
+        if part.empty:
+            lines.append(f"• {label}: 판정된 거래 없음")
+            continue
+        wins = int((part["result"] == "WIN").sum())
+        mean = pd.to_numeric(part["profit_pct"], errors="coerce").mean()
+        lines.append(f"• {label}: {len(part)}건 중 익절 {wins}건 ({wins / len(part) * 100:.0f}%), 평균 {mean:+.2f}%")
+    return lines
 
 
 def main() -> None:
@@ -30,7 +82,7 @@ def main() -> None:
     print(f"[daily_scan] 기준일: {date}")
 
     failures: list[str] = []
-    pullback_lines: list[str] = []  # 텔레그램(비공개)에만 쓰는 눌림목 후보 요약
+    pullback_lines: list[str] = []  # 텔레그램(비공개)에만 쓰는 눌림목 후보 상세
     paper_saved = 0
     paper_judged = 0
     already_done = False  # 오늘 이미 앞선 실행이 기록했는지 — 텔레그램 요약 중복 방지
@@ -48,10 +100,8 @@ def main() -> None:
             print(f"[daily_scan] {market}: 후보 없음")
             continue
 
-        pullback_lines += [
-            f"- {r['name']}({r['ticker']}) 진입 {int(r['buy_price']):,} / 목표 {int(r['take_profit']):,} / 손절 {int(r['stop_loss']):,}"
-            for _, r in df.iterrows()
-        ]
+        for _, r in df.iterrows():
+            pullback_lines += _candidate_lines(r, market)
         ok, err, saved, skipped = save_scan_results(df, "day", market, date)
         if ok:
             print(f"[daily_scan] {market}: {saved}건 저장, {skipped}건 중복 스킵")
@@ -97,18 +147,23 @@ def main() -> None:
         print(f"[paper] 모의 추적 실패: {e}")
         failures.append("paper")
 
-    # 텔레그램 요약(비공개 채널이라 종목명 포함 가능). 하루 여러 번 도는 배치라 그날 첫 실행만 보내고, 실패는 항상 보냄
+    # 텔레그램(비공개 채널이라 종목명 포함 가능). 하루 여러 번 도는 배치라 그날 첫 실행만 보내고, 실패는 항상 보냄
     if not already_done or failures:
         lines = [
-            f"[매일 배치] 기준일 {date[:4]}-{date[4:6]}-{date[6:]}",
-            "상태: " + ("정상" if not failures else f"일부 실패 ({', '.join(failures)})"),
-            f"모의추적: 신규 후보 {paper_saved}건 기록, 판정 갱신 {paper_judged}건",
-            f"눌림목 기록 판정 갱신 {updated}건",
+            f"<b>[눌림목] {date[:4]}-{date[4:6]}-{date[6:]}</b>",
+            _market_line(date),
+            *(pullback_lines or ["", "오늘은 조건을 통과한 종목이 없습니다."]),
             "",
-            "참고 · 눌림목 후보 (검증되지 않은 조건, 판단 근거로 쓰지 마세요):",
-            *(pullback_lines or ["- 오늘은 후보 없음"]),
+            "<b>규칙</b>: 다음날 시초가가 진입가 ±1% 이내일 때만 · 손절가에 닿으면 매도 · 5거래일 지나면 청산",
+            "",
+            "<b>실제 성적</b> (자동 판정)",
+            *_performance_lines(),
+            "",
+            "배치 상태: " + ("정상" if not failures else f"일부 실패 ({', '.join(failures)})")
+            + f" · 눌림목 판정 {updated}건 · 모의추적 신규 {paper_saved}건, 판정 {paper_judged}건",
         ]
-        print(f"[notify] 텔레그램 요약 {'전송' if send_telegram(chr(10).join(lines)) else '건너뜀/실패'}")
+        sent = send_telegram(chr(10).join(lines), as_html=True)
+        print(f"[notify] 텔레그램 요약 {'전송' if sent else '건너뜀/실패'}")
 
     # 실패를 Actions에서 "성공"으로 보이지 않게 비정상 종료
     if failures:

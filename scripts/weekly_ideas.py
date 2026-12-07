@@ -168,7 +168,8 @@ def main() -> None:
         "",
         "이 조건 조합이 수익을 낸다는 증거는 아직 없습니다. 성적이 쌓여 t값이 계산되면(약 5개월 후) 그때 판단 재료가 됩니다.",
     ]
-    _send_report(date, picked)
+    if bool(P.get("telegram", False)):
+        _send_report(date, picked)
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[ideas] 요약 작성 완료: {out_path}")
