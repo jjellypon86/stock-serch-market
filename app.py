@@ -5,6 +5,7 @@ import streamlit as st
 
 from backtest import run_backtest, run_backtest_grid, run_edge_study, run_variant_study
 from paper import load_paper_history, summarize_paper, update_paper_results
+from ideas import load_ideas_history, summarize_ideas
 from scanner import scan_day_trading, scan_swing
 from analysis import calc_feature_distribution, run_full_analysis
 from sheets import evaluate_strategy, is_configured, load_history, save_analysis_report, save_scan_results, update_results
@@ -66,9 +67,9 @@ if "debug_coin_day" not in st.session_state:
 if "debug_coin_swing" not in st.session_state:
     st.session_state.debug_coin_swing: dict[str, int] = {}
 
-tab_day, tab_swing, tab_backtest, tab_verify, tab_coin_day, tab_coin_swing, tab_coin_verify, tab_paper = st.tabs([
+tab_day, tab_swing, tab_backtest, tab_verify, tab_coin_day, tab_coin_swing, tab_coin_verify, tab_paper, tab_ideas = st.tabs([
     "📊 단기 (당일 매매)", "📅 스윙 (1주일)", "🔬 백테스트", "📈 검증",
-    "🪙 코인 단기", "🪙 코인 스윙", "🪙 코인 검증", "📡 모의추적",
+    "🪙 코인 단기", "🪙 코인 스윙", "🪙 코인 검증", "📡 모의추적", "💡 아이디어",
 ])
 
 
@@ -1145,3 +1146,52 @@ with tab_paper:
                 use_container_width=True,
                 hide_index=True,
             )
+
+
+# 아이디어 탭 (매출은 늘고 차트는 빠진 종목 후보 — 매주 자동 발굴, 추천 아님)
+with tab_ideas:
+    st.subheader("💡 아이디어: 매출은 늘고 차트는 빠진 종목 후보")
+    st.caption(
+        "매주 일요일 저녁 자동으로 조건을 통과한 후보를 찾아 이곳에 올립니다. **추천이 아니라 조건 통과 목록**이며, "
+        "이 조건의 수익성은 아직 검증되지 않았습니다. 아래 '지금까지의 성적'이 쌓이면서 증거가 됩니다."
+    )
+
+    if not is_configured():
+        st.warning("Google Sheets가 연동되지 않았습니다. Streamlit Cloud Secrets에 `gcp_service_account`를 설정해 주세요.")
+    else:
+        df_ideas = load_ideas_history()
+        if df_ideas.empty:
+            st.info("아직 기록된 후보가 없습니다. 다음 주간 자동 실행(일요일 저녁)부터 쌓입니다.")
+        else:
+            idea_dates = sorted(df_ideas["scan_date"].astype(str).unique(), reverse=True)
+            picked_date = st.selectbox("기준일", idea_dates, format_func=lambda d: f"{d[:4]}-{d[4:6]}-{d[6:]}", key="ideas_date")
+            day_ideas = df_ideas[df_ideas["scan_date"].astype(str) == picked_date]
+            st.markdown(f"**후보 {len(day_ideas)}개** (매출 증가율 순 정렬이며 평가 순위가 아닙니다)")
+            st.dataframe(
+                day_ideas[["name", "market", "ticker", "close", "quarter", "rev_yoy", "op_eok", "high52", "vol60", "mcap_eok"]].rename(
+                    columns={
+                        "name": "종목", "market": "시장", "ticker": "코드", "close": "종가",
+                        "quarter": "기준 분기", "rev_yoy": "매출 증가율(전년동기, %)", "op_eok": "영업이익(억)",
+                        "high52": "52주 고점 대비(%)", "vol60": "60일 변동성(연, %)", "mcap_eok": "시총(억)",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            with st.expander("조건과 읽는 법"):
+                st.markdown(
+                    "- **조건:** 최근 확정 분기 매출이 전년 같은 분기보다 20% 이상 증가 · 52주 고점 대비 -20%~-50% · 최근 분기 영업이익 흑자 · "
+                    "60일 변동성 상위 30%와 최근 20일 15% 이상 급등 종목 제외\n"
+                    "- **왜 변동성·급등을 거르나:** 10년 팩터 검증에서 변동성이 크고 복권처럼 급등한 종목이 이후 평균적으로 가장 부진했습니다(가장 견고한 결과).\n"
+                    "- **한계:** 재무는 최근 5개 분기만 보며 과거 데이터로 이 조건을 검증하지 못했습니다. 테마·업황·수급·밸류에이션은 반영되지 않습니다. "
+                    "사기 전에 사업 내용, 최근 공시, 이익의 질을 직접 확인하세요. 투자 권유가 아닙니다."
+                )
+
+            st.markdown("**지금까지의 성적** (20·60거래일 뒤 시장지수 대비, 비용 0.33% 반영)")
+            idea_stats = summarize_ideas(df_ideas)
+            if idea_stats and any(s.get("판정 완료", 0) for s in idea_stats):
+                st.table(pd.DataFrame(idea_stats))
+                st.caption("t값은 28일 블록이 5개 이상 쌓여야 계산됩니다. 판단 기준: 비용후 초과 > 0, t값 ≥ 2, 표본 30건 이상, 최소 6개월 관찰.")
+            else:
+                st.info("아직 20거래일이 지난 후보가 없어 판정 전입니다. 첫 기록일로부터 약 한 달 뒤부터 쌓입니다.")

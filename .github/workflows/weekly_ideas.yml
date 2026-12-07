@@ -1,0 +1,64 @@
+name: Weekly Ideas
+
+on:
+  schedule:
+    - cron: '3 10 * * 0'      # 매주 일요일 UTC 10:03 = KST 19:03 (금요일 종가 기준 후보 발굴)
+  workflow_dispatch: {}
+  push:
+    paths:                    # 스크립트/워크플로우를 수정해 푸시하면 자동 실행
+      - 'scripts/weekly_ideas.py'
+      - '.github/workflows/weekly_ideas.yml'
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  ideas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Write Streamlit secrets
+        env:
+          SECRETS_TOML: ${{ secrets.STREAMLIT_SECRETS_TOML }}
+        run: |
+          mkdir -p .streamlit
+          printf '%s' "$SECRETS_TOML" > .streamlit/secrets.toml
+
+      - name: Build ideas
+        shell: bash
+        run: python scripts/weekly_ideas.py ideas_summary.md 2>&1 | tee run.log
+
+      - name: Open issue (종목명 없는 요약만)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create --repo "${{ github.repository }}" \
+            --title "💡 주간 아이디어 $(TZ=Asia/Seoul date +%Y-%m-%d)" \
+            --body-file ideas_summary.md
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "@jjellypon86 주간 아이디어 발굴이 실패했습니다. 로그: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo "마지막 로그(스트림릿 경고 제외, 종목명은 로그에 출력하지 않음):"
+            echo '```'
+            grep -v -e ScriptRunContext -e "No runtime found" run.log | tail -n 40 || true
+            echo '```'
+          } > fail.md
+          gh issue create --repo "${{ github.repository }}" \
+            --title "⚠️ 주간 아이디어 실패 $(TZ=Asia/Seoul date +%Y-%m-%d)" \
+            --body-file fail.md || true
