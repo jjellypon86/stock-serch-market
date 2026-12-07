@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -1035,7 +1036,13 @@ def _build_factor_frame(df_raw: pd.DataFrame, ticker: str, window_start: pd.Time
     return feat.reset_index()
 
 
-def _collect_factor_frames(months: int, markets: list[str] | None, sample_size: int) -> pd.DataFrame | None:
+def _collect_factor_frames(
+    months: int,
+    markets: list[str] | None,
+    sample_size: int,
+    builder: Callable[[pd.DataFrame, str, pd.Timestamp], pd.DataFrame] | None = None,
+) -> pd.DataFrame | None:
+    build = builder or _build_factor_frame
     markets = markets or ["KOSPI", "KOSDAQ"]
     now = datetime.now()
     end_date = now.strftime("%Y%m%d")
@@ -1062,7 +1069,7 @@ def _collect_factor_frames(months: int, markets: list[str] | None, sample_size: 
         df_raw = get_ohlcv(ticker, start_date, end_date)
         if len(df_raw) < 300:
             continue
-        frame = _build_factor_frame(df_raw, ticker, window_start)
+        frame = build(df_raw, ticker, window_start)
         if not frame.empty:
             frames.append(frame)
     progress.empty()
@@ -1178,5 +1185,134 @@ def run_factor_study(
         "검정 수": len(FACTORS) * len(FACTOR_HORIZONS),
         "합격선 |t|": FACTOR_T_PASS,
         "비용(%)": round(EDGE_COST_PCT, 2),
+    }])
+    return {"meta": meta, "result": pd.DataFrame(rows)}
+
+
+# ── 종목 고정 타이밍 검증 (이미 고른 종목에서 눌림목 때 사는 게 나은가) ────────────────
+# 종목 선택 효과와 타이밍 효과를 분리: 각 종목의 (시장 대비 초과수익) 평균을 그 종목의 기준선으로 삼고,
+# 신호일 수익이 기준선보다 얼마나 높은지(타이밍 효과)만 측정한다. 시장 방향은 같은 날 전체 평균을 빼서 제거.
+# 사전 고정: 종목군 2 × 보유 3 = 6개 검정, 합격 = 블록 t·종목 t 모두 |t| ≥ 2.5 + 전반/후반 부호 일치.
+
+TIMING_HORIZONS: list[int] = [20, 40, 60]
+TIMING_T_PASS = 2.5
+TIMING_FALLEN_MIN = -0.60  # 52주 고점 대비 하한 (그 이하는 붕괴 종목으로 제외)
+TIMING_FALLEN_MAX = -0.20  # 52주 고점 대비 상한 ("차트가 빠진" 종목)
+
+
+def _build_timing_frame(df_raw: pd.DataFrame, ticker: str, window_start: pd.Timestamp) -> pd.DataFrame:
+    """종목 하나의 눌림 조건 구성요소 + 미래 수익률(다음날 시가 매수 → N거래일째 종가). 벡터화."""
+    full = add_rsi(add_moving_averages(df_raw))
+    close, open_, high, vol = full["종가"], full["시가"], full["고가"], full["거래량"]
+
+    feat = pd.DataFrame(index=full.index)
+    feat["ma60_gap"] = close / full["MA60"] - 1
+    feat["ma60_up"] = full["MA60"] > full["MA60"].shift(1)
+    feat["pullback_pct"] = (close / full["MA20"] - 1) * 100
+    feat["ma20_up3"] = (full["MA20"] > full["MA20"].shift(1)) & (full["MA20"].shift(1) > full["MA20"].shift(2))
+    feat["down3"] = (close.diff() < 0).astype(float).rolling(3).sum()
+    feat["rsi"] = full["RSI"]
+    feat["high52"] = close / high.rolling(250).max() - 1
+    feat["log_dollar_vol"] = np.log1p((close * vol).rolling(20).mean())
+
+    entry = open_.shift(-1)
+    for horizon in TIMING_HORIZONS:
+        feat[f"fwd{horizon}"] = (close.shift(-horizon) / entry - 1) * 100
+    feat = feat.replace([np.inf, -np.inf], np.nan)
+
+    feat = feat[feat.index >= window_start]
+    feat = feat.dropna(subset=["ma60_gap", "pullback_pct", "rsi", "high52", "log_dollar_vol", "fwd20"])
+    feat["ticker"] = ticker
+    feat.index.name = "date"
+    return feat.reset_index()
+
+
+def run_timing_study(
+    months: int = 120,
+    markets: list[str] | None = None,
+    sample_size: int = 300,
+) -> dict[str, pd.DataFrame]:
+    """
+    종목 고정 타이밍 검증. 반환: meta, result.
+    - 전체 종목: 눌림목(추세 속 눌림: 종가>MA60·MA60 상승, 3일 중 2일↑ 하락, MA20 -2.1~+1%, MA20 3일 상승, RSI≤70)
+    - 빠진 종목: 52주 고점 대비 -20~-60% 종목에서 같은 눌림 조건(추세 조건 대신 낙폭 조건)
+    효과 = (신호일 시장대비 초과수익) − (그 종목의 기준선 평균). 양(+)이면 눌림목에서 사는 편이 같은 종목 평균보다 낫다.
+    """
+    all_df = _collect_factor_frames(months, markets, sample_size, _build_timing_frame)
+    if all_df is None:
+        return {}
+    all_df = all_df[all_df["log_dollar_vol"] >= np.log1p(VARIANT_MIN_DOLLAR_VOL)].copy()
+    all_df = all_df[all_df.groupby("date")["ticker"].transform("count") >= 30].copy()
+    if all_df.empty:
+        return {}
+
+    trend = (all_df["ma60_gap"] > 0) & all_df["ma60_up"]
+    pull = (
+        (all_df["down3"] >= 2)
+        & all_df["pullback_pct"].between(-PULLBACK_BAND_PCT, 1.0)
+        & all_df["ma20_up3"]
+        & (all_df["rsi"] <= 70)
+    )
+    fallen = all_df["high52"].between(TIMING_FALLEN_MIN, TIMING_FALLEN_MAX)
+    universes: dict[str, tuple[pd.Series, pd.Series]] = {
+        "전체 종목 · 눌림목(추세 속)": (pd.Series(True, index=all_df.index), trend & pull),
+        "빠진 종목(52주 고점 -20~-60%) · 눌림": (fallen, fallen & pull),
+    }
+
+    dates = sorted(all_df["date"].unique())
+    rank_map = {d: i for i, d in enumerate(dates)}
+    all_df["_rank"] = all_df["date"].map(rank_map)
+    half = len(dates) // 2
+
+    rows: list[dict[str, float | str]] = []
+    for horizon in TIMING_HORIZONS:
+        col = f"fwd{horizon}"
+        excess = all_df[col] - all_df.groupby("date")[col].transform("mean")  # 같은 날 시장 평균 제거
+        for name, (eligible_mask, signal_mask) in universes.items():
+            valid = eligible_mask & excess.notna()
+            elig = all_df.loc[valid, ["ticker", "_rank", col]].copy()
+            elig["ex"] = excess[valid]
+            elig["center"] = elig["ex"] - elig.groupby("ticker")["ex"].transform("mean")  # 종목 기준선 제거
+            sig = elig[signal_mask.loc[valid].to_numpy()]
+            if len(sig) < 30:
+                continue
+
+            mean_effect = float(sig["center"].mean())
+            t_block = _tstat(sig.groupby(sig["_rank"] // horizon)["center"].mean())
+            per_stock = sig.groupby("ticker")["center"].agg(["mean", "count"])
+            per_stock = per_stock[per_stock["count"] >= 3]
+            t_stock = _tstat(per_stock["mean"])
+            first = float(sig.loc[sig["_rank"] < half, "center"].mean())
+            second = float(sig.loc[sig["_rank"] >= half, "center"].mean())
+            sign = float(np.sign(mean_effect)) or 1.0
+
+            passed = (
+                abs(t_block) >= TIMING_T_PASS
+                and abs(t_stock) >= TIMING_T_PASS
+                and first * sign > 0
+                and second * sign > 0
+            )
+            verdict = ("유의·눌림목이 낫다" if mean_effect > 0 else "유의·눌림목이 나쁘다") if passed else "불확실"
+            rows.append({
+                "종목군·신호": name,
+                "보유(거래일)": horizon,
+                "신호 수": len(sig),
+                "종목 수(3회+)": len(per_stock),
+                "신호일 평균수익(%)": round(float(sig[col].mean()), 2),
+                "같은 종목 평균(%)": round(float(elig[col].mean()), 2),
+                "타이밍 효과(%)": round(mean_effect, 2),
+                "블록 t": round(t_block, 2),
+                "종목 t": round(t_stock, 2),
+                "효과 양(+)인 종목(%)": round(float((per_stock["mean"] > 0).mean() * 100), 1) if len(per_stock) else float("nan"),
+                "전반/후반(%)": f"{first:.2f} / {second:.2f}",
+                "판정": verdict,
+            })
+
+    meta = pd.DataFrame([{
+        "거래일 수": len(dates),
+        "거래가능 종목-일": len(all_df),
+        "종목 수": all_df["ticker"].nunique(),
+        "검정 수": len(universes) * len(TIMING_HORIZONS),
+        "합격선 |t|": TIMING_T_PASS,
     }])
     return {"meta": meta, "result": pd.DataFrame(rows)}
