@@ -1,0 +1,55 @@
+name: Portfolio Study
+
+on:
+  workflow_dispatch: {}      # Actions 탭에서 수동 실행
+  push:
+    paths:                   # 스크립트/워크플로우를 수정해 푸시하면 자동 실행 (검증 결과 재생성)
+      - 'scripts/portfolio_study.py'
+      - '.github/workflows/portfolio_study.yml'
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  study:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run portfolio study
+        shell: bash
+        run: python scripts/portfolio_study.py portfolio_report.md 60 300 2>&1 | tee run.log
+
+      - name: Open issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create --repo "${{ github.repository }}" \
+            --title "🎯 10종목 포트폴리오 검증 $(TZ=Asia/Seoul date +%Y-%m-%d)" \
+            --body-file portfolio_report.md
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "@jjellypon86 포트폴리오 검증 실행이 실패했습니다. 로그: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo "마지막 로그(스트림릿 경고 제외):"
+            echo '```'
+            grep -v -e ScriptRunContext -e "No runtime found" run.log | tail -n 40 || true
+            echo '```'
+          } > fail.md
+          gh issue create --repo "${{ github.repository }}" \
+            --title "⚠️ 포트폴리오 검증 실패 $(TZ=Asia/Seoul date +%Y-%m-%d)" \
+            --body-file fail.md || true

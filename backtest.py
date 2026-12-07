@@ -484,6 +484,8 @@ def _build_edge_frame(
     feat["gap"] = (entry / close - 1) * 100                   # 신호일 종가 → 다음날 시가 (오버나이트)
     feat["fwd10"] = (close.shift(-10) / entry - 1) * 100
     feat["fwd20"] = (close.shift(-20) / entry - 1) * 100
+    feat["fwd40"] = (close.shift(-40) / entry - 1) * 100
+    feat["fwd60"] = (close.shift(-60) / entry - 1) * 100
     # 신호 구성 조건 (변형 신호 검증용, scanner.py 필터와 동일 정의)
     feat["down3"] = (close.diff() < 0).astype(float).rolling(3).sum()
     feat["ma20_up3"] = (full["MA20"] > full["MA20"].shift(1)) & (full["MA20"].shift(1) > full["MA20"].shift(2))
@@ -819,3 +821,158 @@ def run_variant_study(
         "합격선 t": VARIANT_T_PASS,
     }])
     return {"meta": meta, "market": pd.DataFrame(market_rows), "variants": pd.DataFrame(rows)}
+
+
+# ── N종목 포트폴리오 검증 (무작위 대조군) ─────────────────────────────────────
+# 목표: "무작위 N종목보다, 그리고 시장 평균보다 이길 확률을 높이는 선택 규칙이 있는가"를 직접 측정한다.
+# 규칙: 거래 가능 종목 중 추세 종목(종가>MA60, MA60 상승)에서 (20일 고점 근접 순위 + 저변동 순위)가 가장 높은 N종목 동일 비중.
+# 보유 H거래일마다 전량 교체(비용 왕복 EDGE_COST_PCT 매번 차감), 같은 날 무작위 N종목 포트폴리오 1,000개와 비교.
+# 합격(사전 고정, 검정 3개 보정): 비용후 평균 초과 > 0, 무작위 대비 상위 2% 이내, t ≥ 2, 시작일 4가지 모두 평균 초과 > 0.
+
+PORTFOLIO_N = 10
+PORTFOLIO_HORIZONS: list[int] = [20, 40, 60]
+PORTFOLIO_RANDOM_PATHS = 1000
+PORTFOLIO_PASS_PERCENTILE = 98.0
+
+
+def _simulate_portfolio_track(
+    groups: dict[pd.Timestamp, pd.DataFrame],
+    dates: list[pd.Timestamp],
+    horizon: int,
+    offset: int,
+    rng: np.random.Generator,
+) -> tuple[list[float], np.ndarray]:
+    """
+    offset부터 horizon 간격으로 리밸런싱한 트랙 하나를 시뮬레이션.
+    반환: (규칙의 기간별 비용후 시장대비 초과수익 리스트, 무작위 포트폴리오 초과수익 행렬[경로 × 기간])
+    """
+    col = f"fwd{horizon}"
+    rule_excess: list[float] = []
+    random_cols: list[np.ndarray] = []
+
+    for d in dates[offset::horizon]:
+        frame = groups[d]
+        valid = frame[frame[col].notna()]
+        if len(valid) < 30:
+            continue
+        candidates = valid.dropna(subset=["_score"])
+        if len(candidates) < PORTFOLIO_N:
+            continue
+
+        values = valid[col].to_numpy(dtype=float)
+        market = float(values.mean())
+        picks = candidates.nlargest(PORTFOLIO_N, "_score")
+        rule_excess.append(float(picks[col].mean()) - market - EDGE_COST_PCT)
+
+        # 같은 날 거래 가능 종목 전체에서 무작위 N종목 (경로마다 독립)
+        n = len(values)
+        idx = np.argpartition(rng.random((PORTFOLIO_RANDOM_PATHS, n)), PORTFOLIO_N, axis=1)[:, :PORTFOLIO_N]
+        random_cols.append(values[idx].mean(axis=1) - market - EDGE_COST_PCT)
+
+    if not random_cols:
+        return [], np.empty((PORTFOLIO_RANDOM_PATHS, 0))
+    return rule_excess, np.column_stack(random_cols)
+
+
+def run_portfolio_study(
+    months: int = 60,
+    markets: list[str] | None = None,
+    sample_size: int = 300,
+    end_offset_months: int = 0,
+) -> dict[str, pd.DataFrame]:
+    """
+    N종목 포트폴리오 검증. 반환: meta, result(보유기간별 지표·판정), robust(시작일 4가지별 평균 초과·백분위)
+    """
+    loaded = _collect_edge_frames(months, markets, sample_size, end_offset_months)
+    if loaded is None:
+        return {}
+    all_df, _ = loaded
+
+    all_df = all_df[all_df["log_dollar_vol"] >= np.log1p(VARIANT_MIN_DOLLAR_VOL)].copy()
+    all_df = all_df[all_df.groupby("date")["ticker"].transform("count") >= 30].copy()
+    if all_df.empty:
+        return {}
+
+    by_date = all_df.groupby("date")
+    dd_rank = by_date["drawdown20"].rank(pct=True)
+    atr_rank = by_date["atr_pct"].rank(pct=True)
+    trend = (all_df["ma60_gap"] > 0) & all_df["ma60_up"]
+    all_df["_score"] = (dd_rank + (1 - atr_rank)).where(trend)
+
+    groups = {d: g for d, g in all_df.groupby("date")}  # 키는 pandas Timestamp
+    dates = sorted(groups)  # numpy datetime64가 아닌 같은 Timestamp 키로 조회해야 KeyError가 나지 않음
+    rng = np.random.default_rng(42)
+
+    result_rows: list[dict[str, float | str]] = []
+    robust_rows: list[dict[str, float | str]] = []
+
+    for horizon in PORTFOLIO_HORIZONS:
+        per_year = 252 / horizon
+        offsets = [0, horizon // 4, horizon // 2, 3 * horizon // 4]
+        track_means: list[float] = []
+        track_pcts: list[float] = []
+        primary: dict[str, float | str] | None = None
+
+        for track_no, offset in enumerate(offsets):
+            rule_excess, random_matrix = _simulate_portfolio_track(groups, dates, horizon, offset, rng)
+            if len(rule_excess) < 5:
+                continue
+            avg = float(np.mean(rule_excess))
+            path_avg = random_matrix.mean(axis=1)
+            percentile = float((path_avg < avg).mean() * 100)
+            track_means.append(avg)
+            track_pcts.append(percentile)
+
+            if track_no == 0:
+                series = pd.Series(rule_excess)
+                std = float(series.std(ddof=1)) if len(series) > 1 else float("nan")
+                tracking_error = std * np.sqrt(per_year)
+
+                def roll_hit(window: int) -> float:
+                    rolled = series.rolling(max(1, window)).mean().dropna()
+                    return round(float((rolled > 0).mean() * 100), 1) if len(rolled) else float("nan")
+
+                primary = {
+                    "보유(거래일)": horizon,
+                    "리밸런싱 횟수": len(rule_excess),
+                    "기간당 비용후 초과(%)": round(avg, 2),
+                    "연 환산 초과(%)": round(avg * per_year, 1),
+                    "이긴 기간 비율(%)": round(float((series > 0).mean() * 100), 1),
+                    "6개월 구간 승률(%)": roll_hit(round(126 / horizon)),
+                    "12개월 구간 승률(%)": roll_hit(round(252 / horizon)),
+                    "연 추적오차(%)": round(tracking_error, 1),
+                    "정보비율": round(avg * per_year / tracking_error, 2) if tracking_error > 0 else float("nan"),
+                    "t값": round(_tstat(series), 2),
+                    "무작위 평균 초과(%)": round(float(path_avg.mean()), 2),
+                    "무작위 대비 백분위(%)": round(percentile, 1),
+                }
+
+        if primary is None:
+            continue
+        all_positive = len(track_means) == len(offsets) and all(m > 0 for m in track_means)
+        t_value = primary["t값"]
+        passed = (
+            float(primary["기간당 비용후 초과(%)"]) > 0
+            and float(primary["무작위 대비 백분위(%)"]) >= PORTFOLIO_PASS_PERCENTILE
+            and isinstance(t_value, float)
+            and t_value >= 2.0
+            and all_positive
+        )
+        primary["판정"] = "합격" if passed else "탈락"
+        result_rows.append(primary)
+        robust_rows.append({
+            "보유(거래일)": horizon,
+            **{f"시작일 {i + 1} 평균초과(%)": round(m, 2) for i, m in enumerate(track_means)},
+            "백분위 평균(%)": round(float(np.mean(track_pcts)), 1),
+            "백분위 최저(%)": round(float(np.min(track_pcts)), 1),
+        })
+
+    meta = pd.DataFrame([{
+        "거래일 수": len(dates),
+        "거래가능 종목-일": len(all_df),
+        "종목 수": all_df["ticker"].nunique(),
+        "포트폴리오 종목 수": PORTFOLIO_N,
+        "무작위 경로 수": PORTFOLIO_RANDOM_PATHS,
+        "비용(%)": round(EDGE_COST_PCT, 2),
+    }])
+    return {"meta": meta, "result": pd.DataFrame(result_rows), "robust": pd.DataFrame(robust_rows)}
