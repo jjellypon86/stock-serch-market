@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 import requests
 
@@ -35,19 +36,27 @@ def _split(text: str) -> list[str]:
     return chunks
 
 
-def send_telegram(text: str) -> bool:
-    """텔레그램으로 전송. 설정이 없거나 실패하면 False (배치를 중단시키지 않음)"""
+def send_telegram(text: str, as_html: bool = False, silent: bool = False) -> bool:
+    """
+    텔레그램으로 전송. 설정이 없거나 실패하면 False (배치를 중단시키지 않음).
+    as_html: <b>·<a> 서식 사용(태그는 한 줄 안에서 닫아야 분할해도 깨지지 않음), silent: 알림음 없이 전송
+    """
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id or not text.strip():
         return False
     for chunk in _split(text):
+        data = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": "true"}
+        if as_html:
+            data["parse_mode"] = "HTML"
+        if silent:
+            data["disable_notification"] = "true"
         try:
-            resp = requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                data={"chat_id": chat_id, "text": chunk, "disable_web_page_preview": "true"},
-                timeout=15,
-            )
+            time.sleep(1.1)  # 같은 대화방에는 초당 1건 정도가 한도
+            resp = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=15)
+            if resp.status_code == 429:  # 한도 초과 시 안내된 시간만큼 기다린 뒤 한 번 더
+                time.sleep(int(resp.json().get("parameters", {}).get("retry_after", 5)) + 1)
+                resp = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=15)
         except Exception as e:  # 예외 메시지에 토큰이 든 URL이 들어갈 수 있어 종류만 출력
             print(f"[notify] 전송 실패: {type(e).__name__}")
             return False

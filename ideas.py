@@ -197,11 +197,20 @@ def build_idea_pool(date: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _industry_code(code: str) -> int | None:
+    """네이버 업종코드 (조회 실패 시 None)"""
+    data = _get_json_retry(f"https://m.stock.naver.com/api/stock/{code}/integration") or {}
+    number = _to_num(data.get("industryCode"))
+    return None if number is None else int(number)
+
+
 def apply_idea_filter(pool: pd.DataFrame) -> pd.DataFrame:
-    """사용자 가설 + 위험 필터를 통과한 후보 (매출 증가율 순 정렬, 평가 순위 아님)"""
+    """사용자 가설 + 위험 필터를 통과한 후보 (매출 증가율 순 정렬, 평가 순위 아님). 우선주·금융업종은 제외"""
     if pool.empty:
         return pool
     df = pool.dropna(subset=["rev_yoy", "high52", "vol60"]).copy()
+    if bool(P.get("exclude_preferred", True)):
+        df = df[df["ticker"].astype(str).str.endswith("0")]
     vol_limit = df["vol60"].quantile(1 - float(P["vol_cut_pct"]) / 100)
     mask = (
         (df["rev_yoy"] >= float(P["min_rev_yoy"]))
@@ -211,7 +220,25 @@ def apply_idea_filter(pool: pd.DataFrame) -> pd.DataFrame:
     )
     if bool(P["require_profit"]):
         mask &= df["op_eok"] > 0
-    return df[mask].sort_values("rev_yoy", ascending=False).head(int(P["max_ideas"])).reset_index(drop=True)
+    ranked = df[mask].sort_values("rev_yoy", ascending=False).reset_index(drop=True)
+
+    # 업종 조회는 종목당 1회 호출이므로, 상한 개수가 찰 때까지만 순서대로 확인
+    excluded = {int(c) for c in P.get("exclude_industry_codes", [])}
+    limit = int(P["max_ideas"])
+    keep: list[int] = []
+    financial = unknown = 0
+    for idx, ticker in ranked["ticker"].items():
+        if len(keep) >= limit:
+            break
+        industry = _industry_code(str(ticker)) if excluded else 0
+        if industry is None:
+            unknown += 1  # 업종을 확인하지 못하면 금융사가 섞일 수 있어 제외
+        elif industry in excluded:
+            financial += 1
+        else:
+            keep.append(idx)
+    print(f"[ideas] 업종 확인: 금융업종 {financial}종목 제외, 업종 확인 실패 {unknown}종목 제외")
+    return ranked.loc[keep].reset_index(drop=True)
 
 
 def _get_ideas_worksheet():
@@ -249,6 +276,8 @@ def save_ideas(df: pd.DataFrame, scan_date: str) -> tuple[bool, str, int, int, i
         ws = _get_ideas_worksheet()
         existing: dict[tuple[str, str], tuple[int, dict[str, object]]] = {}
         for i, er in enumerate(ws.get_all_records()):
+            if str(er.get("tag", "")) != TAG:  # 조건 버전(tag)이 다르면 별도 기록
+                continue
             existing[(str(er.get("scan_date", "")), _norm_ticker(er.get("ticker", "")))] = (i + 2, er)
 
         rows: list[list[object]] = []
@@ -381,7 +410,7 @@ def load_ideas_history() -> pd.DataFrame:
         return pd.DataFrame(columns=IDEAS_COLUMNS)
     df = pd.DataFrame(records)
     df["ticker"] = df["ticker"].map(_norm_ticker)
-    return df
+    return df[df["tag"].astype(str) == TAG]  # 현재 조건 버전만 표시·집계
 
 
 def summarize_ideas(df: pd.DataFrame) -> list[dict[str, object]]:
