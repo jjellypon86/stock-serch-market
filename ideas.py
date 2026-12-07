@@ -149,6 +149,9 @@ def enrich_candidates(picked: pd.DataFrame) -> pd.DataFrame:
     extras = [_fetch_annual(str(t)) for t in out["ticker"]]
     for col in ("op_margin", "debt_ratio", "roe", "per", "pbr"):
         out[col] = [e.get(col, float("nan")) for e in extras]
+    if "financial" in out.columns:
+        # 금융업은 예금·보험부채 때문에 부채비율이 구조적으로 높아 비교 대상이 아니므로 비워 둔다(체크에서 제외)
+        out.loc[out["financial"], "debt_ratio"] = float("nan")
     return out
 
 
@@ -205,7 +208,7 @@ def _industry_code(code: str) -> int | None:
 
 
 def apply_idea_filter(pool: pd.DataFrame) -> pd.DataFrame:
-    """사용자 가설 + 위험 필터를 통과한 후보 (매출 증가율 순 정렬, 평가 순위 아님). 우선주·금융업종은 제외"""
+    """사용자 가설 + 위험 필터를 통과한 후보 (매출 증가율 순 정렬, 평가 순위 아님). 우선주는 제외, 금융주는 별도 한도"""
     if pool.empty:
         return pool
     df = pool.dropna(subset=["rev_yoy", "high52", "vol60"]).copy()
@@ -222,23 +225,27 @@ def apply_idea_filter(pool: pd.DataFrame) -> pd.DataFrame:
         mask &= df["op_eok"] > 0
     ranked = df[mask].sort_values("rev_yoy", ascending=False).reset_index(drop=True)
 
-    # 업종 조회는 종목당 1회 호출이므로, 상한 개수가 찰 때까지만 순서대로 확인
-    excluded = {int(c) for c in P.get("exclude_industry_codes", [])}
-    limit = int(P["max_ideas"])
-    keep: list[int] = []
-    financial = unknown = 0
+    # 금융주가 목록을 채우지 않도록 일반 종목과 금융주의 한도를 따로 둔다. 업종 조회는 한도가 찰 때까지만
+    codes = {int(c) for c in P.get("financial_industry_codes", [])}
+    limit, max_financial = int(P["max_ideas"]), int(P.get("max_financial", 5))
+    general: list[int] = []
+    financial: list[int] = []
+    unknown = 0
     for idx, ticker in ranked["ticker"].items():
-        if len(keep) >= limit:
+        if len(general) >= limit and len(financial) >= max_financial:
             break
-        industry = _industry_code(str(ticker)) if excluded else 0
+        industry = _industry_code(str(ticker))
         if industry is None:
-            unknown += 1  # 업종을 확인하지 못하면 금융사가 섞일 수 있어 제외
-        elif industry in excluded:
-            financial += 1
-        else:
-            keep.append(idx)
-    print(f"[ideas] 업종 확인: 금융업종 {financial}종목 제외, 업종 확인 실패 {unknown}종목 제외")
-    return ranked.loc[keep].reset_index(drop=True)
+            unknown += 1  # 업종을 확인하지 못하면 부채비율 적용 여부를 알 수 없어 제외
+        elif industry in codes:
+            if len(financial) < max_financial:
+                financial.append(idx)
+        elif len(general) < limit:
+            general.append(idx)
+    print(f"[ideas] 업종 확인: 일반 {len(general)}종목, 금융 {len(financial)}종목, 확인 실패 {unknown}종목 제외")
+    out = ranked.loc[sorted(general + financial)].copy()
+    out["financial"] = out.index.isin(financial)
+    return out.reset_index(drop=True)
 
 
 def _get_ideas_worksheet():

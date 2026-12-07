@@ -14,6 +14,11 @@ permissions:
   contents: read
   issues: write
 
+# 두 실행이 시트에 동시에 써서 중복 저장되는 것을 방지
+concurrency:
+  group: weekly-ideas
+  cancel-in-progress: false
+
 jobs:
   ideas:
     runs-on: ubuntu-24.04

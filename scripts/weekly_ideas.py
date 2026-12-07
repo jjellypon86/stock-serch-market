@@ -53,7 +53,8 @@ def _candidate_message(no: int, total: int, r: pd.Series) -> str:
     ]
     for item in check["items"]:
         mark = "✅" if item["충족"] is True else ("❌" if item["충족"] is False else "➖")
-        lines.append(f"{mark} {item['항목']}: {escape(str(item['값'] or '정보 없음'))}")
+        value = item["값"] or ("금융업은 적용 안 함" if r.get("financial") and item["항목"] == "재무 건전성" else "정보 없음")
+        lines.append(f"{mark} {item['항목']}: {escape(str(value))}")
     lines += [
         "",
         f"종가 {_f(r['close'], ',.0f')}원 · 시총 {_f(r['mcap_eok'], ',.0f')}억",
@@ -107,7 +108,7 @@ def _send_report(date: str, picked: pd.DataFrame) -> None:
         "<b>모의추적(저변동·고점근접·추세)</b>",
         *_stat_lines([paper] if paper else []),
         "",
-        "<b>조건</b>: 매출 전년동기 +20%↑, 52주 고점 대비 -20~-50%, 영업이익 흑자, 고변동·급등·금융업종·우선주 제외",
+        "<b>조건</b>: 매출 전년동기 +20%↑, 52주 고점 대비 -20~-50%, 영업이익 흑자, 고변동·급등·우선주 제외, 금융주는 최대 5개(부채비율 미적용)",
         "<b>체크 기준</b>: 매출 +30%↑ · 4분기 연속 흑자 · 부채비율 200%↓ · 영업이익률 5%↑ · 고점 대비 -20~-35% · 변동성 45%↓",
     ]
     sent += int(send_telegram("\n".join(footer), as_html=True, silent=True))
@@ -153,7 +154,7 @@ def main() -> None:
         f"- 거래 가능 종목 중 재무 확인이 된 {len(pool)}종목에서 **조건을 통과한 후보 {len(picked)}개**를 비공개 시트에 기록했습니다.",
         "- **목록은 앱의 '💡 아이디어' 탭에서 확인하세요.** 종목명은 공개 저장소 보호를 위해 이 알림에 쓰지 않습니다.",
         f"- 조건: 최근 확정 분기 매출 전년동기 대비 +{float(P['min_rev_yoy']):.0f}% 이상, 52주 고점 대비 {float(P['fall_min']):.0f}%~{float(P['fall_max']):.0f}%, "
-        f"최근 분기 영업이익 흑자, 변동성 상위 {P['vol_cut_pct']}%·최근 급등 종목·금융업종·우선주 제외. 추천이 아니라 조건 통과 목록입니다.",
+        f"최근 분기 영업이익 흑자, 변동성 상위 {P['vol_cut_pct']}%·최근 급등 종목·우선주 제외(금융주는 별도 한도). 추천이 아니라 조건 통과 목록입니다.",
         f"- 기준 체크리스트(성장·이익·재무 건전성·수익성·주가 위치·변동성)를 5개 이상 충족한 후보: {met5}개 (앱 후보 표·상세 카드에서 확인)",
         "",
         "## 지금까지의 성적 (20·60거래일 뒤 시장지수 대비, 비용 0.33% 반영)",
