@@ -7,6 +7,7 @@ Streamlit 서버 없이 `python scripts/daily_scan.py`로 직접 실행 가능.
 필요한 환경: .streamlit/secrets.toml (워크플로에서 STREAMLIT_SECRETS_TOML 시크릿으로 생성)
 """
 
+import os
 import sys
 from html import escape
 from pathlib import Path
@@ -183,7 +184,8 @@ def main() -> None:
         failures.append("paper")
 
     # 텔레그램(비공개 채널이라 종목명 포함 가능). 하루 여러 번 도는 배치라 그날 첫 실행만 보내고, 실패는 항상 보냄
-    if not already_done or failures:
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"  # 수동 실행은 사용자가 받으려고 돌린 것이라 항상 전송
+    if not already_done or failures or manual:
         performance = _performance_lines()  # 시트 캐시를 비우고 최신 기록을 읽음
         lines = [
             f"<b>[눌림목] {date[:4]}-{date[4:6]}-{date[6:]}</b>",
