@@ -1,3 +1,4 @@
+import html
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -184,7 +185,8 @@ def get_stock_news(ticker: str, count: int = 3) -> list[dict]:
     try:
         resp = requests.get(url, headers=_NAVER_HEADERS, timeout=5)
         groups = resp.json()
-        items = groups[0].get("items", []) if groups else []
+        # 응답은 기사 묶음 목록이고 묶음 하나에 1건뿐인 경우가 많아 전체 묶음을 펼쳐서 사용
+        items = [item for group in groups or [] for item in group.get("items", [])]
 
         results = []
         for item in items[:count]:
@@ -194,7 +196,8 @@ def get_stock_news(ticker: str, count: int = 3) -> list[dict]:
                 if len(raw_dt) >= 12 else raw_dt
             )
             results.append({
-                "title": item.get("title", ""),
+                # 제목의 대괄호가 마크다운 링크 문법을 깨뜨리므로 이스케이프
+                "title": html.unescape(item.get("title", "")).replace("[", "\\[").replace("]", "\\]"),
                 "date": date,
                 "url": item.get("mobileNewsUrl", ""),
             })
